@@ -80,7 +80,11 @@ jobs:
           done
 
       - name: Re-arm next run if before cutoff
-        if: always() && steps.guard.outputs.skip != 'true'
+        # Deliberately NOT always(): if this run is manually cancelled or
+        # the loop step genuinely fails, do not re-arm a successor. (The
+        # loop step itself swallows curl errors with `|| true`, so a normal
+        # completed run still reaches here and re-arms as expected.)
+        if: success() && steps.guard.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.RERUN_TOKEN }}
         run: |
