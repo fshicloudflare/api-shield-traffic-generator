@@ -1,20 +1,87 @@
 name: Generate API traffic
 
+# Self-looping traffic generator.
+#
+# GitHub's `schedule` trigger is best-effort and was observed to not fire
+# reliably (0 runs in 2.5+ hours on a fresh */10 cron). So the core loop
+# does NOT rely on it: a single job loops internally with precise `sleep`
+# timing for ~5.5 hours (just under the 6h GitHub-hosted runner limit), then
+# re-arms itself by dispatching a fresh run via the GitHub API using a
+# repo-scoped PAT (RERUN_TOKEN secret) -- the default GITHUB_TOKEN is
+# blocked from re-triggering workflows by design, to prevent infinite loops.
+#
+# The `schedule` trigger is kept as a low-frequency watchdog: if the
+# self-rearm chain ever dies, the next watchdog tick starts a fresh chain.
+# It no-ops if a chain is already active, so it won't spawn duplicates.
+#
+# Stops re-arming automatically after STOP_AFTER_EPOCH (10 days + buffer
+# from when this was set up).
+
 on:
-  schedule:
-    # Every 10 minutes. GitHub may delay/coalesce runs under load; the
-    # resulting rate still comfortably exceeds the 500 requests / endpoint /
-    # 10-day threshold required by Cloudflare API Shield Discovery.
-    - cron: "*/10 * * * *"
   workflow_dispatch: {}
+  schedule:
+    - cron: "*/30 * * * *"
+
+concurrency:
+  group: traffic-loop
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+
+env:
+  BASE_URL: https://api.liberation.solonenterprise.uk
+  # 2026-12-25T11:29:38Z (10 days + 12h buffer from setup on 2026-12-14)
+  STOP_AFTER_EPOCH: "1798198178"
 
 jobs:
   hit-api:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 350
     steps:
-      - uses: actions/checkout@v4
-      - name: Call demo API endpoints
+      - name: Skip if a chain is already running (watchdog no-op)
+        id: guard
+        if: github.event_name == 'schedule'
         env:
-          BASE_URL: https://api.liberation.solonenterprise.uk
-        run: bash scripts/generate-traffic.sh
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          other_active=$(gh run list --repo "$GITHUB_REPOSITORY" \
+            --workflow generate-traffic.yml \
+            --status in_progress \
+            --json databaseId \
+            --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID)] | length")
+          echo "other_active=$other_active"
+          if [ "$other_active" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.guard.outputs.skip != 'true'
+
+      - name: Traffic loop (~5.5h, pings every 10 min)
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          for i in $(seq 1 32); do
+            echo "=== iteration $i/32 at $(date -u +%FT%TZ) ==="
+            bash scripts/generate-traffic.sh || true
+            if [ "$i" -lt 32 ]; then sleep 600; fi
+          done
+
+      - name: Re-arm next run if before cutoff
+        if: always() && steps.guard.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RERUN_TOKEN }}
+        run: |
+          now=$(date -u +%s)
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::RERUN_TOKEN secret is not set; chain will stop here."
+            exit 1
+          fi
+          if [ "$now" -lt "$STOP_AFTER_EPOCH" ]; then
+            echo "Re-arming next run ($now < $STOP_AFTER_EPOCH)"
+            gh workflow run generate-traffic.yml --repo "$GITHUB_REPOSITORY"
+          else
+            echo "Past cutoff ($now >= $STOP_AFTER_EPOCH); not re-arming. Demo traffic generation complete."
+          fi
