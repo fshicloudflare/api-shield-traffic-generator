@@ -18,7 +18,14 @@ name: Generate API traffic
 # from when this was set up).
 
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Number of 10-min-spaced pings in this run (for testing; the re-arm step always uses the defaults)"
+        default: "32"
+      sleep_seconds:
+        description: "Seconds to sleep between pings (for testing; the re-arm step always uses the defaults)"
+        default: "600"
   schedule:
     - cron: "*/30 * * * *"
 
@@ -62,11 +69,14 @@ jobs:
 
       - name: Traffic loop (~5.5h, pings every 10 min)
         if: steps.guard.outputs.skip != 'true'
+        env:
+          ITERATIONS: ${{ github.event.inputs.iterations || '32' }}
+          SLEEP_SECONDS: ${{ github.event.inputs.sleep_seconds || '600' }}
         run: |
-          for i in $(seq 1 32); do
-            echo "=== iteration $i/32 at $(date -u +%FT%TZ) ==="
+          for i in $(seq 1 "$ITERATIONS"); do
+            echo "=== iteration $i/$ITERATIONS at $(date -u +%FT%TZ) ==="
             bash scripts/generate-traffic.sh || true
-            if [ "$i" -lt 32 ]; then sleep 600; fi
+            if [ "$i" -lt "$ITERATIONS" ]; then sleep "$SLEEP_SECONDS"; fi
           done
 
       - name: Re-arm next run if before cutoff
